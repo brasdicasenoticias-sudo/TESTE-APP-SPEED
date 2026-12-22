@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f172a">
+<title>Speed Flash Motorista</title>
+<style>
+[hidden]{display:none!important}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0f172a;color:#f8fafc;font-family:system-ui,"Segoe UI",Roboto,sans-serif}
+#app{position:fixed;top:0;left:0;right:0;bottom:0;display:flex;flex-direction:column}
+#topo{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#111827;border-bottom:1px solid #1f2937}
+#topo b{font-size:16px}
+#topo span{font-size:11px;background:#d97706;color:#fffbeb;padding:3px 9px;border-radius:999px;font-weight:700}
+#mapa{flex:0 0 40%;background:#1e293b}
+#painel{flex:1;min-height:0;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:9px;background:#111827}
+input{width:100%;padding:10px;border-radius:9px;border:1px solid #374151;background:#0f172a;color:#f8fafc;font:inherit;font-size:14px}
+.linha{display:flex;gap:8px}.linha input{flex:1;min-width:0}
+button{font:inherit;cursor:pointer}
+.bt{padding:12px 14px;border:0;border-radius:10px;background:#38bdf8;color:#0f172a;font-weight:800;font-size:15px}
+.bt.ok{background:#22c55e;color:#052e16}
+.bt.sec{background:#374151;color:#f3f4f6;font-weight:700}
+.bt:disabled{opacity:.5;cursor:not-allowed}
+.box{background:#1e293b;border:1px solid #38bdf8;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}
+#resumoPed{font-size:15px;font-weight:700}
+#lista{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;font-size:13px}
+#lista li{background:#111827;padding:6px 9px;border-radius:7px;word-break:break-word}
+#status{font-size:13px;color:#94a3b8;min-height:16px;word-break:break-word}
+#semConfig{position:fixed;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;color:#94a3b8;background:#0f172a}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topo"><b>Speed Flash</b><span>Motorista</span></div>
+  <div id="mapa"></div>
+  <div id="painel">
+    <div id="blocoConexao">
+      <input id="nome" placeholder="Seu nome" style="margin-bottom:8px">
+      <div class="linha">
+        <input id="cod" placeholder="Código da corrida" maxlength="8" style="text-transform:uppercase">
+        <button id="btnConectar" class="bt" disabled>Conectar</button>
+      </div>
+    </div>
+
+    <div id="blocoPedido" class="box" hidden>
+      <div id="resumoPed"></div>
+      <ul id="lista"></ul>
+      <button id="btnAceitar" class="bt ok" hidden>Aceitar corrida</button>
+      <button id="btnChegou" class="bt sec" hidden>Cheguei na origem</button>
+      <button id="btnViagem" class="bt sec" hidden>Iniciar</button>
+      <button id="btnFim" class="bt sec" hidden>Finalizar</button>
+    </div>
+
+    <div id="status"></div>
+  </div>
+</div>
+<div id="semConfig" hidden>App não configurado: falta a chave do Google. Abra este arquivo e preencha a linha GOOGLE_KEY no início do script.</div>
+
+<script>
+/* ===== CONFIGURAÇÃO (preencha a chave do Google) ===== */
+const CONFIG = {
+  GOOGLE_KEY: "AIzaSyChjsrI4QoNeeRoLWj7cHza60fniXh405A",
+  FIREBASE_URL: "https://speed-flash-teste-default-rtdb.firebaseio.com"
+};
+
+const $ = id => document.getElementById(id);
+const fmt = v => v.toLocaleString('pt-BR', { style:'currency', currency:'BRL' });
+let map, linha, la, veic, marc = [], ped = null, es = null, cod = '', vistoT = {}, watchId = null, wake = null;
+function msg(t, erro){ const s = $('status'); s.textContent = t || ''; s.style.color = erro ? '#f87171' : '#94a3b8'; }
+
+/* ---------- Google Maps ---------- */
+function carregarMapa(){
+  if(!CONFIG.GOOGLE_KEY || CONFIG.GOOGLE_KEY.indexOf('COLE_') === 0){ $('app').hidden = true; $('semConfig').hidden = false; return; }
+  window.gm_authFailure = () => msg('Não foi possível carregar o mapa. Tente novamente mais tarde.', true);
+  const s = document.createElement('script');
+  s.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(CONFIG.GOOGLE_KEY) + '&libraries=geometry&callback=iniciar&loading=async';
+  s.onerror = () => msg('Sem conexão com o mapa. Verifique a internet.', true);
+  document.head.appendChild(s); msg('Carregando mapa...');
+}
+window.iniciar = function(){
+  map = new google.maps.Map($('mapa'), { center:{lat:-23.4538, lng:-46.5333}, zoom:13, streetViewControl:false, mapTypeControl:false });
+  linha = new google.maps.Polyline({ map, strokeColor:'#38bdf8', strokeWeight:6, strokeOpacity:.9 });
+  la = new google.maps.Polyline({ map, strokeOpacity:0, icons:[{ icon:{ path:'M 0,-1 0,1', strokeOpacity:1, strokeColor:'#facc15', scale:3 }, offset:'0', repeat:'14px' }] });
+  veic = new google.maps.Marker({ map, visible:false, zIndex:999, title:'Você',
+    icon:{ path:google.maps.SymbolPath.CIRCLE, scale:11, fillColor:'#f97316', fillOpacity:1, strokeColor:'#fff', strokeWeight:3 } });
+  $('btnConectar').disabled = false; msg('Digite o código da corrida que o cliente passou.');
+};
+const wp = v => ({ location:{ latLng:{ latitude:v.lat, longitude:v.lng } } });
+async function rotaAte(o, d, modo){
+  const corpo = { origin:wp(o), destination:wp(d), travelMode:modo, languageCode:'pt-BR', units:'METRIC' };
+  if(modo === 'DRIVE'){ corpo.routingPreference = 'TRAFFIC_AWARE'; corpo.departureTime = new Date(Date.now() + 60000).toISOString(); }
+  const r = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'X-Goog-Api-Key':CONFIG.GOOGLE_KEY, 'X-Goog-FieldMask':'routes.polyline.encodedPolyline' },
+    body:JSON.stringify(corpo)
+  });
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok || !j.routes || !j.routes.length) throw { message:'sem rota' };
+  return google.maps.geometry.encoding.decodePath(j.routes[0].polyline.encodedPolyline);
+}
+
+/* ---------- Firebase ---------- */
+const dbUrl = CONFIG.FIREBASE_URL.replace(/\/+$/, '');
+function conectarFb(){
+  if(es) es.close(); vistoT = {};
+  es = new EventSource(dbUrl + '/corridas/' + cod + '.json');
+  const f = ev => { try{
+    const d = JSON.parse(ev.data); if(!d) return; const p = d.path || '/';
+    if(p === '/'){ if(d.data) Object.keys(d.data).forEach(k => rec(d.data[k])); }
+    else if(p.split('/').length === 2) rec(d.data);
+  }catch(e){} };
+  es.addEventListener('put', f); es.addEventListener('patch', f);
+  es.onerror = () => msg('Reconectando ao servidor...', true);
+}
+function rec(m){ if(!m || !m.tipo || m.de === 'motorista') return; if(vistoT[m.tipo] === m.t) return; vistoT[m.tipo] = m.t; aoReceber(m); }
+async function enviar(m){
+  m.de = 'motorista'; m.t = Date.now();
+  const r = await fetch(dbUrl + '/corridas/' + cod + '/' + m.tipo + '.json', { method:'PUT', body:JSON.stringify(m) });
+  if(!r.ok) throw { message:'erro ' + r.status }; return r;
+}
+
+/* ---------- pedido recebido ---------- */
+const pass = () => ped && ped.svc === 'pass';
+function cor(t){
+  if(t === 'F') return pass() ? '#ef4444' : '#a855f7';
+  if(t === 'I') return pass() ? '#22c55e' : '#64748b';
+  return { C:'#22c55e', E:'#ef4444', P:'#f59e0b' }[t] || '#64748b';
+}
+const rot = p => p.tipo === 'F' ? (pass() ? 'B' : 'F') : p.tipo + p.n;
+function pino(pos, t, txt, tit){
+  return new google.maps.Marker({ map, position:pos, title:tit, label:{ text:txt, color:'#fff', fontWeight:'700', fontSize:'12px' },
+    icon:{ path:google.maps.SymbolPath.CIRCLE, scale:14, fillColor:cor(t), fillOpacity:1, strokeColor:'#fff', strokeWeight:2 } });
+}
+function mostrarPedido(m){
+  ped = m;
+  const cam = google.maps.geometry.encoding.decodePath(m.poly); linha.setPath(cam);
+  marc.forEach(x => x.setMap(null)); marc = [];
+  marc.push(pino(m.origem, 'I', pass() ? 'A' : 'I', 'Origem'));
+  m.paradas.forEach(s => marc.push(pino({ lat:s.lat, lng:s.lng }, s.tipo, rot(s), s.end)));
+  const lim = new google.maps.LatLngBounds(); cam.forEach(p => lim.extend(p)); map.fitBounds(lim);
+  $('resumoPed').textContent = m.cat.nome + ' • ' + m.km.toFixed(1).replace('.', ',') + ' km • ' + m.min + ' min • ' + fmt(m.preco);
+  const ul = $('lista'); ul.innerHTML = '';
+  m.paradas.forEach(s => { const li = document.createElement('li'); li.textContent = rot(s) + ' · ' + s.end; li.style.borderLeft = '4px solid ' + cor(s.tipo); ul.appendChild(li); });
+  $('btnViagem').textContent = pass() ? 'Iniciar corrida' : 'Iniciar entregas';
+  $('blocoConexao').hidden = true; $('blocoPedido').hidden = false; $('btnAceitar').hidden = false;
+  msg('Pedido recebido. Toque em Aceitar corrida.');
+}
+function aoReceber(m){
+  if(m.tipo === 'pedido') mostrarPedido(m);
+  if(m.tipo === 'etapa' && m.etapa === 'cancelada'){ msg('O cliente cancelou o pedido.', true); encerrar(); }
+}
+function parar(){
+  if(watchId !== null){ navigator.geolocation.clearWatch(watchId); watchId = null; }
+  if(wake){ wake.release().catch(() => {}); wake = null; }
+}
+function encerrar(){
+  parar(); if(es){ es.close(); es = null; }
+  ['btnAceitar', 'btnChegou', 'btnViagem', 'btnFim'].forEach(i => $(i).hidden = true);
+  la.setPath([]); linha.setPath([]); veic.setVisible(false); marc.forEach(x => x.setMap(null)); marc = [];
+  $('blocoPedido').hidden = true; $('blocoConexao').hidden = false; $('cod').value = ''; ped = null;
+}
+
+/* ---------- ações do motorista ---------- */
+$('btnConectar').onclick = () => {
+  const c = $('cod').value.trim().toUpperCase();
+  if(c.length < 6) return msg('Digite o código da corrida.', true);
+  cod = c; conectarFb(); msg('Conectado. Aguardando o pedido do cliente...');
+};
+$('btnAceitar').onclick = () => {
+  if(!navigator.geolocation) return msg('Este aparelho não tem geolocalização.', true);
+  enviar({ tipo:'aceito', nome:$('nome').value.trim() || 'Motorista' }).catch(e => msg('Falha ao avisar o cliente (' + e.message + ').', true));
+  $('btnAceitar').hidden = true; $('btnChegou').hidden = false;
+  msg('Corrida aceita. Sua posição está sendo enviada ao cliente.');
+  try{ if(navigator.wakeLock) navigator.wakeLock.request('screen').then(w => { wake = w; }).catch(() => {}); }catch(e){}
+  let aprox = false, ult = 0;
+  watchId = navigator.geolocation.watchPosition(async g => {
+    const pos = { lat:g.coords.latitude, lng:g.coords.longitude };
+    veic.setPosition(pos); veic.setVisible(true); map.panTo(pos);
+    if(Date.now() - ult > 4000){ ult = Date.now(); enviar({ tipo:'pos', lat:pos.lat, lng:pos.lng }).catch(() => {}); }
+    if(!aprox && ped){ aprox = true; try{ la.setPath(await rotaAte(pos, ped.origem, ped.cat.modo)); }catch(e){} }
+  }, e => msg('Erro de GPS: ' + e.message + '. Ligue a localização e permita o acesso.', true), { enableHighAccuracy:true, maximumAge:2000 });
+};
+$('btnChegou').onclick = () => { enviar({ tipo:'etapa', etapa:'chegou' }).catch(() => {}); $('btnChegou').hidden = true; $('btnViagem').hidden = false; msg('Você chegou na origem.'); };
+$('btnViagem').onclick = () => { enviar({ tipo:'etapa', etapa:'viagem' }).catch(() => {}); la.setPath([]); $('btnViagem').hidden = true; $('btnFim').hidden = false; msg('Siga a rota azul.'); };
+$('btnFim').onclick = async () => { try{ await enviar({ tipo:'etapa', etapa:'fim' }); }catch(e){} encerrar(); msg('Finalizado. Obrigado!'); };
+
+carregarMapa();
+</script>
+</body>
+</html>
